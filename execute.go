@@ -1,6 +1,7 @@
 package binarymultistmt
 
 import (
+	"bytes"
 	"context"
 	"database/sql/driver"
 	"encoding/binary"
@@ -662,33 +663,43 @@ func (c *Conn) execute(ctx context.Context, b *Batch, explicitTxn bool) (*Execut
 		hasResultSet[i] = ps.hasResultSet
 	}
 
-	// BEGIN is written into the very same pipeline as the EXECUTEs below,
-	// not as its own separate write-then-wait round trip: once every
+	// BEGIN and every EXECUTE are encoded into one buffer first and then
+	// handed to the socket in a single Write call, rather than one Write
+	// per packet. Two reasons:
+	//
+	//  1. With TCP_NODELAY (Go's default for TCP conns), one Write per
+	//     packet can leave as one TCP segment per packet. A single Write
+	//     lets the kernel pack the whole pipeline into as few segments as
+	//     the MSS allows — for a typical small OLTP batch, exactly one.
+	//  2. Encoding every payload before writing anything means an encode
+	//     error (bad argument type, oversize payload) leaves nothing on the
+	//     wire, so the Conn stays in sync. Writing packet by packet could
+	//     fail halfway, after BEGIN and earlier EXECUTEs were already sent
+	//     with their responses never read.
+	//
+	// BEGIN's own response is read first, right before the per-statement
+	// read loop — see below — rather than synchronously here: once every
 	// statement is already prepared (the common case on a reused Conn —
 	// see stmtCacheLimit), this is the difference between two round trips
-	// for a batch and one. BEGIN's own response is read first, right before
-	// the per-statement read loop — see below — rather than synchronously
-	// here.
+	// for a batch and one.
+	var pipeline bytes.Buffer
 	if explicitTxn {
-		if err := writeComQuery(c.raw, "BEGIN"); err != nil {
-			c.broken = true
-			return nil, fmt.Errorf("write BEGIN: %w", err)
+		if err := writeComQuery(&pipeline, "BEGIN"); err != nil {
+			return nil, fmt.Errorf("encode BEGIN: %w", err)
 		}
 	}
-
 	for i, s := range stmts {
 		payload, err := buildExecutePayload(ids[i], s.Args)
 		if err != nil {
-			// Nothing has been written to the wire for this statement yet
-			// (buildExecutePayload is pure encoding), so the connection
-			// itself is still in sync — unlike the write/read failures
-			// below, this doesn't need c.broken.
 			return nil, fmt.Errorf("encode exec #%d (%s): %w", i, s.SQL, err)
 		}
-		if err := writePacket(c.raw, payload); err != nil {
-			c.broken = true
-			return nil, fmt.Errorf("write exec #%d: %w", i, err)
+		if err := writePacket(&pipeline, payload); err != nil {
+			return nil, fmt.Errorf("encode exec #%d (%s): %w", i, s.SQL, err)
 		}
+	}
+	if _, err := c.raw.Write(pipeline.Bytes()); err != nil {
+		c.broken = true
+		return nil, fmt.Errorf("write pipeline: %w", err)
 	}
 
 	if explicitTxn {
