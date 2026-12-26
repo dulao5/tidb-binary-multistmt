@@ -209,7 +209,9 @@ func TestExecute_PipelineIsOneWrite(t *testing.T) {
 
 // TestExecuteAutoCommit_PipelineIsOneWrite: without a transaction there is
 // no BEGIN and no COMMIT, so the whole batch is exactly one Write holding
-// only the EXECUTE packets.
+// SET autocommit=1, the EXECUTE packets, and SET autocommit=0. The two SET
+// responses must not shift statement indexes: a mid-batch failure and a
+// row-returning statement are reported to the right callbacks.
 func TestExecuteAutoCommit_PipelineIsOneWrite(t *testing.T) {
 	client, server := pipePair(t)
 	rc := &recordingConn{Conn: client}
@@ -217,33 +219,77 @@ func TestExecuteAutoCommit_PipelineIsOneWrite(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- func() error {
-			if _, err := readPacket(server); err != nil {
+			if _, err := readPacket(server); err != nil { // PREPARE INSERT
 				return err
 			}
 			writeRawPacket(server, 0, buildPrepareOKPacket(7, 0, 0))
-			for i := 0; i < 3; i++ {
+			if _, err := readPacket(server); err != nil { // PREPARE SELECT
+				return err
+			}
+			writeRawPacket(server, 0, buildPrepareOKPacket(8, 1, 0))
+			writeRawPacket(server, 0, buildColumnDefPacket("a", colTypeLongLong, false))
+			writeRawPacket(server, 0, []byte{0xFE, 0x00, 0x00})
+			for i := 0; i < 2+4; i++ {
 				if _, err := readPacket(server); err != nil {
 					return err
 				}
 			}
-			for i := 0; i < 3; i++ {
-				writeRawPacket(server, 0, []byte{0x00})
-			}
+			writeRawPacket(server, 0, []byte{0x00})                // SET autocommit=1
+			writeRawPacket(server, 0, []byte{0x00})                // #0 INSERT
+			writeRawPacket(server, 0, buildErrPacket(1062, "dup")) // #1 INSERT
+			writeRawPacket(server, 0, []byte{0x00})                // #2 INSERT
+			writeRawPacket(server, 0, []byte{0x01})                // #3 SELECT
+			writeRawPacket(server, 0, buildColumnDefPacket("a", colTypeLongLong, false))
+			writeRawPacket(server, 0, []byte{0xFE, 0x00, 0x00})
+			writeRawPacket(server, 0, buildBinaryRowPacket([]any{int64(42)}, encodeInt64Row))
+			writeRawPacket(server, 0, []byte{0xFE, 0x00, 0x00})
+			writeRawPacket(server, 0, []byte{0x00}) // SET autocommit=0
 			return nil
 		}()
 	}()
 
 	c := newTestConn(rc)
+	type seen struct {
+		idx int
+		err error
+		row []any
+	}
+	var calls []seen
 	b := NewBatch()
 	for i := 0; i < 3; i++ {
-		b.Add("INSERT INTO t VALUES (?)", []any{int64(i)}, nil)
+		b.Add("INSERT INTO t VALUES (?)", []any{int64(i)}, func(sr *StatementResult) {
+			calls = append(calls, seen{idx: sr.Index, err: sr.Err})
+		})
 	}
+	b.Add("SELECT a FROM t", nil, func(sr *StatementResult) {
+		calls = append(calls, seen{idx: sr.Index, err: sr.Err, row: sr.Rows.Next()})
+	})
 	res, err := c.ExecuteAutoCommit(context.Background(), b)
-	if err != nil || !res.AllSucceeded {
-		t.Fatalf("ExecuteAutoCommit: res=%+v err=%v", res, err)
+	if err != nil {
+		t.Fatalf("ExecuteAutoCommit: %v", err)
+	}
+	if res.AllSucceeded || res.TxnAborted {
+		t.Fatalf("expected AllSucceeded=false, TxnAborted=false, got %+v", res)
 	}
 	if err := <-done; err != nil {
 		t.Fatalf("fake server: %v", err)
+	}
+	if len(calls) != 4 {
+		t.Fatalf("expected 4 callbacks, got %+v", calls)
+	}
+	for i, cl := range calls {
+		if cl.idx != i {
+			t.Fatalf("callback #%d got Index %d", i, cl.idx)
+		}
+		if (cl.err != nil) != (i == 1) {
+			t.Fatalf("callback #%d: unexpected Err %v", i, cl.err)
+		}
+	}
+	if len(calls[3].row) != 1 || calls[3].row[0].(int64) != 42 {
+		t.Fatalf("SELECT callback got row %v, want [42]", calls[3].row)
+	}
+	if c.needsRollback {
+		t.Fatalf("a failed ExecuteAutoCommit leaves nothing to roll back")
 	}
 
 	writes := rc.nonPrepareWrites()
@@ -251,14 +297,20 @@ func TestExecuteAutoCommit_PipelineIsOneWrite(t *testing.T) {
 		t.Fatalf("expected exactly 1 Write call, got %d", len(writes))
 	}
 	pkts := splitPackets(t, writes[0])
-	if len(pkts) != 3 {
-		t.Fatalf("expected 3 EXECUTE packets in the Write, got %d", len(pkts))
+	if len(pkts) != 2+4 {
+		t.Fatalf("expected SET + 4 EXECUTEs + SET in the Write, got %d packets", len(pkts))
 	}
-	for i, p := range pkts {
+	if string(pkts[0]) != "\x03SET autocommit=1" || string(pkts[5]) != "\x03SET autocommit=0" {
+		t.Fatalf("pipeline must be wrapped in SET autocommit=1 / SET autocommit=0, got first %q last %q", pkts[0], pkts[5])
+	}
+	for i := 0; i < 3; i++ {
 		want, _ := buildExecutePayload(7, []any{int64(i)})
-		if !bytes.Equal(p, want) {
-			t.Fatalf("EXECUTE #%d bytes differ\n got % x\nwant % x", i, p, want)
+		if !bytes.Equal(pkts[1+i], want) {
+			t.Fatalf("EXECUTE #%d bytes differ\n got % x\nwant % x", i, pkts[1+i], want)
 		}
+	}
+	if want, _ := buildExecutePayload(8, nil); !bytes.Equal(pkts[4], want) {
+		t.Fatalf("EXECUTE #3 bytes differ\n got % x\nwant % x", pkts[4], want)
 	}
 }
 
