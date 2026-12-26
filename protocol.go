@@ -68,6 +68,15 @@ func readPacket(r io.Reader) ([]byte, error) {
 	return payload, nil
 }
 
+// errPacketCode returns an ERR packet's error code, or 0 if p is too short
+// to carry one.
+func errPacketCode(p []byte) uint16 {
+	if len(p) < 3 {
+		return 0
+	}
+	return binary.LittleEndian.Uint16(p[1:3])
+}
+
 func errPacketText(p []byte) string {
 	if len(p) < 9 {
 		return fmt.Sprintf("short ERR packet: % x", p)
