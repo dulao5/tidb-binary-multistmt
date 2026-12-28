@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"fmt"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,9 +44,14 @@ type DB struct {
 
 // Open opens dsn (a standard go-sql-driver/mysql DSN) and returns a DB that
 // AcquireConn draws hijacked connections from, capped at maxConns
-// concurrently live physical connections.
+// concurrently live physical connections. As with Dial, every connection
+// runs with autocommit=0 and a DSN setting autocommit otherwise is rejected.
 func Open(dsn string, maxConns int) (*DB, error) {
 	netName := dialNetworkName()
+	hijackDSN, err := sessionDSN(dsn, netName)
+	if err != nil {
+		return nil, err
+	}
 	db := &DB{
 		maxConns: maxConns,
 		pending:  make(map[uint64]chan net.Conn),
@@ -76,7 +80,6 @@ func Open(dsn string, maxConns int) (*DB, error) {
 		return c, nil
 	})
 
-	hijackDSN := strings.Replace(dsn, "tcp(", netName+"(", 1)
 	factory, err := sql.Open("mysql", hijackDSN)
 	if err != nil {
 		return nil, err

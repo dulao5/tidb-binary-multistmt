@@ -52,6 +52,8 @@ To achieve both **ultra-low latency** and **low CPU overhead**, we developed **`
     - If all statements succeed -> client sends `COMMIT`.
     - If any statement fails -> client sends `ROLLBACK`.
   - Even though subsequent statements were executed on the server, issuing a `ROLLBACK` in a pessimistic transaction safely undoes everything, **guaranteeing strict all-or-nothing atomicity (ACID)**.
+  - One case needs extra care: on a deadlock (error 1213), or a lazy uniqueness check failure (8147, with `tidb_constraint_check_in_place_pessimistic=OFF`), TiDB rolls back the whole transaction, not just the failing statement, and the session leaves the transaction. Under `autocommit=1` the statements already pipelined behind it would each commit on their own, out of reach of `ROLLBACK`. The library therefore runs every connection with `autocommit=0` (a DSN with `autocommit=1` is rejected), so those statements run in a new implicit transaction that `ROLLBACK` discards. `ExecuteResult.TxnAborted` / `AbortedAt` report this case.
+  - If you forget `Rollback()` after a failed batch, the next `Execute`/`ExecuteAutoCommit` on that connection sends `ROLLBACK` first, in the same write; closing a pooled connection in that state discards it instead of returning it to the pool. Leftovers of a failed batch are never committed.
   - The entire pessimistic transaction takes exactly **2 TCP communications**!
 
 ---
@@ -236,7 +238,7 @@ b.Add(sql, args, nil)
 
 ### 5. `ExecuteAutoCommit`: Transaction-Free Execution
 For read-only batches or best-effort writes where partial execution is acceptable:
-- Skips `BEGIN` and `COMMIT` entirely; runs under autocommit.
+- Skips `BEGIN` and `COMMIT` entirely; each statement commits on its own. Since connections otherwise run with `autocommit=0`, the batch is wrapped in `SET autocommit=1` ... `SET autocommit=0` inside the same single write.
 - Entire batch executes in **just 1 TCP round trip**!
 
 ```go

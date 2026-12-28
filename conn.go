@@ -28,6 +28,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -70,6 +71,12 @@ type Conn struct {
 	broken   bool    // set on any connection/protocol-level failure — see execute.go
 	poolConn *sql.Conn
 
+	// needsRollback is set when Execute leaves server-side work that must
+	// never be committed (a failed batch, or a rejected BEGIN) and cleared
+	// once a ROLLBACK for it succeeds. See execute's pipeline construction
+	// for why a leftover must be rolled back before anything else runs.
+	needsRollback bool
+
 	stmtCacheLimit int                      // see defaultStmtCacheLimit; <= 0 means unlimited
 	stmtCache      map[string]*list.Element // sqlText -> its node in stmtLRU
 	stmtLRU        *list.List               // front = most recently used; Value is *stmtCacheEntry
@@ -104,8 +111,17 @@ func (c *Conn) SetStmtCacheLimit(n int) {
 // normal handshake/auth, then hijacks the underlying net.Conn for direct
 // binary-protocol use. The returned Conn owns that connection for its
 // lifetime; call Close when done.
+//
+// The session always runs with autocommit=0, so that Rollback can undo
+// every statement of a failed batch even when a deadlock made TiDB abort
+// the transaction mid-batch (see ExecuteResult.TxnAborted). A DSN that sets
+// autocommit to anything else is rejected with an error.
 func Dial(ctx context.Context, dsn string) (*Conn, error) {
 	netName := dialNetworkName()
+	hijackDSN, err := sessionDSN(dsn, netName)
+	if err != nil {
+		return nil, err
+	}
 	capture := make(chan net.Conn, 1)
 	mysql.RegisterDialContext(netName, func(ctx context.Context, addr string) (net.Conn, error) {
 		d := net.Dialer{}
@@ -117,7 +133,6 @@ func Dial(ctx context.Context, dsn string) (*Conn, error) {
 		return c, nil
 	})
 
-	hijackDSN := strings.Replace(dsn, "tcp(", netName+"(", 1)
 	db, err := sql.Open("mysql", hijackDSN)
 	if err != nil {
 		return nil, err
@@ -155,6 +170,48 @@ func Dial(ctx context.Context, dsn string) (*Conn, error) {
 	}, nil
 }
 
+// sessionDSN rewrites a caller's DSN for a hijacked connection: its tcp
+// network is routed through the dial hook registered as netName, and the
+// session is forced to autocommit=0 (sent by the driver as a SET right after
+// the handshake, before the connection is hijacked).
+//
+// Why autocommit=0: when a statement fails with an error after which TiDB
+// rolls back the whole transaction rather than just the statement (deadlock
+// 1213, or 8147 from a lazy uniqueness check), the session leaves the
+// transaction. The statements already pipelined behind the failed one still
+// run. Under autocommit=1 each of them would commit on its own and a later
+// ROLLBACK could not undo them; under autocommit=0 they run in a new implicit
+// transaction that ROLLBACK discards. ExecuteAutoCommit switches autocommit
+// on only for the span of its own pipeline (see execute).
+//
+// A DSN that asks for autocommit to be on is rejected rather than silently
+// overridden, since the caller evidently expected different semantics.
+func sessionDSN(dsn, netName string) (string, error) {
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		return "", err
+	}
+	for k, v := range cfg.Params {
+		if !strings.EqualFold(k, "autocommit") {
+			continue
+		}
+		switch strings.ToLower(strings.Trim(v, "'\"")) {
+		case "0", "off", "false":
+			delete(cfg.Params, k) // re-added below under one canonical key
+		default:
+			return "", fmt.Errorf("binarymultistmt: DSN parameter %s=%s is not supported: connections always run with autocommit=0 so that Rollback can undo every statement of a failed batch (use ExecuteAutoCommit for per-statement commits)", k, v)
+		}
+	}
+	if cfg.Params == nil {
+		cfg.Params = make(map[string]string)
+	}
+	cfg.Params["autocommit"] = "0"
+	if cfg.Net == "tcp" {
+		cfg.Net = netName
+	}
+	return cfg.FormatDSN(), nil
+}
+
 // destroy physically closes c: the raw socket, and (via driver.ErrBadConn)
 // tells database/sql to drop poolConn rather than return it to any pool.
 func (c *Conn) destroy() error {
@@ -172,11 +229,14 @@ func (c *Conn) destroy() error {
 // and its dedicated factory *sql.DB. For an AcquireConn-sourced Conn, it
 // instead returns c to its DB's own idle pool for reuse by a later
 // AcquireConn call — unless c suffered a connection/protocol-level failure
-// (see Execute/Rollback's doc comments), in which case it is destroyed
-// instead. Either way, c must not be used after Close.
+// (see Execute/Rollback's doc comments), or a failed batch on it was never
+// rolled back, in which case it is destroyed instead (the server discards
+// the open transaction and releases its locks when the connection closes,
+// rather than the locks staying held while c sits idle). Either way, c must
+// not be used after Close.
 func (c *Conn) Close() error {
 	if c.pool != nil {
-		c.pool.release(c, c.broken)
+		c.pool.release(c, c.broken || c.needsRollback)
 		return nil
 	}
 	err := c.destroy()

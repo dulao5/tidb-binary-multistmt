@@ -238,23 +238,27 @@ func TestExecute_CallbackFiresExactlyOnce(t *testing.T) {
 }
 
 // TestExecuteAutoCommit_SkipsBeginAndCommit confirms ExecuteAutoCommit never
-// sends BEGIN before pipelining EXECUTEs. Absence of a trailing COMMIT is
-// confirmed implicitly: if ExecuteAutoCommit mistakenly tried to send one,
-// the server goroutine below (which only ever reads PREPARE then EXECUTE)
-// would never consume it, and the client's write would block until
-// pipePair's deadline and surface as a write-timeout error instead of nil.
+// sends BEGIN before pipelining EXECUTEs: the command right after PREPARE is
+// SET autocommit=1 (sessions otherwise run with autocommit=0), then the
+// EXECUTE, then SET autocommit=0. Absence of a trailing COMMIT is confirmed
+// implicitly: if ExecuteAutoCommit mistakenly tried to send one, the server
+// goroutine below would never consume it, and the client's write would
+// block until pipePair's deadline and surface as a write-timeout error
+// instead of nil.
 func TestExecuteAutoCommit_SkipsBeginAndCommit(t *testing.T) {
 	client, server := pipePair(t)
-	var gotOpcode byte
+	var got [][]byte
 	go func() {
 		readPacket(server) // drain COM_STMT_PREPARE
 		writeRawPacket(server, 0, buildPrepareOKPacket(1, 0, 0))
 
-		pkt, _ := readPacket(server) // should be COM_STMT_EXECUTE, not BEGIN's COM_QUERY
-		if len(pkt) > 0 {
-			gotOpcode = pkt[0]
+		for i := 0; i < 3; i++ { // SET autocommit=1, EXECUTE, SET autocommit=0
+			pkt, _ := readPacket(server)
+			got = append(got, pkt)
 		}
-		writeRawPacket(server, 0, []byte{0x00}) // OK for the EXECUTE
+		for i := 0; i < 3; i++ {
+			writeRawPacket(server, 0, []byte{0x00})
+		}
 	}()
 
 	c := &Conn{raw: client, stmtCache: make(map[string]*list.Element), stmtLRU: list.New()}
@@ -266,8 +270,11 @@ func TestExecuteAutoCommit_SkipsBeginAndCommit(t *testing.T) {
 	if !res.AllSucceeded {
 		t.Fatalf("expected success")
 	}
-	if gotOpcode != comStmtExecute {
-		t.Fatalf("expected the command right after PREPARE to be COM_STMT_EXECUTE (0x%02x), got 0x%02x — ExecuteAutoCommit must not send BEGIN", comStmtExecute, gotOpcode)
+	if len(got) != 3 ||
+		string(got[0]) != "\x03SET autocommit=1" ||
+		len(got[1]) == 0 || got[1][0] != comStmtExecute ||
+		string(got[2]) != "\x03SET autocommit=0" {
+		t.Fatalf("expected [SET autocommit=1, COM_STMT_EXECUTE, SET autocommit=0] after PREPARE, got %q", got)
 	}
 }
 

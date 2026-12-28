@@ -18,10 +18,32 @@ import (
 // responses) from a connection/protocol-level failure (Execute aborts
 // immediately and the Conn must be discarded).
 type SQLError struct {
-	msg string
+	// Number is the server's error code from the ERR packet (e.g. 1062 for
+	// a duplicate key, 1213 for a deadlock).
+	Number uint16
+	msg    string
 }
 
 func (e *SQLError) Error() string { return e.msg }
+
+func newSQLError(errPacket []byte) *SQLError {
+	return &SQLError{Number: errPacketCode(errPacket), msg: errPacketText(errPacket)}
+}
+
+// Server error codes after which TiDB rolls back the whole pessimistic
+// transaction, not just the failing statement (see ExecuteResult.TxnAborted).
+const (
+	errCodeDeadlock                 = 1213 // ER_LOCK_DEADLOCK
+	errCodeLazyUniquenessCheckFails = 8147 // tidb_constraint_check_in_place_pessimistic=OFF
+)
+
+func abortsTxn(err error) bool {
+	var sqlErr *SQLError
+	if !errors.As(err, &sqlErr) {
+		return false
+	}
+	return sqlErr.Number == errCodeDeadlock || sqlErr.Number == errCodeLazyUniquenessCheckFails
+}
 
 // CommitError reports that COMMIT itself was rejected by the server after
 // every statement in the batch individually reported success — as opposed
@@ -62,9 +84,12 @@ type BeginFailedStatement struct {
 // vanishingly rare (see Execute's doc comment on how BEGIN is pipelined),
 // but by the time the rejection is read, every statement in the batch has
 // already been written right behind BEGIN in the same pipeline, so every
-// one of them has already reached the server and been processed under
-// ordinary autocommit, not inside the transaction Execute's caller asked
-// for.
+// one of them has already reached the server and been processed outside
+// the transaction Execute's caller asked for. Because this package runs
+// every session with autocommit=0 (see Dial), they ran inside an implicit
+// transaction that is never committed: call Rollback to discard it (if the
+// caller doesn't, the next Execute/ExecuteAutoCommit on c rolls it back
+// first, and Close on a pooled Conn discards the connection).
 //
 // Unlike a true in-doubt/undetermined outcome (e.g. a network failure
 // during COMMIT, where the client genuinely cannot tell whether the server
@@ -78,22 +103,8 @@ type BeginFailedStatement struct {
 // This package reports every statement's outcome and leaves what to do
 // about it entirely to the caller (or whatever reads this from a log line,
 // since Error() renders every statement's SQL, args, and status) — even
-// when every Statements entry succeeded. That case is the closest to
-// harmless, but it is not automatically equivalent to having called
-// ExecuteAutoCommit: each statement ran as its own independent autocommit
-// transaction with its own start timestamp, not sharing one snapshot the
-// way statements inside a single BEGIN...COMMIT transaction would have.
-// An application whose batch relied on every statement seeing the same
-// consistent snapshot (e.g. two SELECTs expected to agree with each other,
-// or a later statement's logic implicitly depending on an earlier one's
-// read not being concurrently modified in between) may have gotten a
-// materially different outcome than intended, even though nothing
-// individually failed. When some statements succeeded and some failed, the
-// batch's atomicity contract was violated outright, and there is no way
-// for this package to roll back the ones that already landed under
-// autocommit. Either way, deciding what — if anything — needs reconciling
-// is an application-level judgment call this package does not attempt to
-// make for you.
+// when every Statements entry succeeded. Nothing in the batch is committed
+// either way; a caller that wants the batch applied must run it again.
 type BeginFailedError struct {
 	// Err is BEGIN's own rejection (typically a *SQLError).
 	Err        error
@@ -102,7 +113,7 @@ type BeginFailedError struct {
 
 func (e *BeginFailedError) Error() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "BEGIN failed: %v; %d statement(s) already ran outside a transaction (autocommit) because they were already pipelined behind BEGIN", e.Err, len(e.Statements))
+	fmt.Fprintf(&b, "BEGIN failed: %v; %d statement(s) already ran outside the requested transaction because they were already pipelined behind BEGIN (in an implicit transaction that is not committed; Rollback discards it)", e.Err, len(e.Statements))
 	for _, s := range e.Statements {
 		status := "OK"
 		if s.Err != nil {
@@ -173,7 +184,7 @@ func (it *RowIterator) Next() []any {
 		return nil
 	}
 	if row[0] == 0xFF {
-		it.err = &SQLError{msg: errPacketText(row)}
+		it.err = newSQLError(row)
 		it.done = true
 		return nil
 	}
@@ -203,6 +214,20 @@ type ExecuteResult struct {
 	// caller to explicitly call Rollback (or decide something else). See
 	// the package doc comment.
 	AllSucceeded bool
+
+	// TxnAborted reports that, inside Execute's transaction, a statement
+	// failed with an error after which TiDB rolls back the whole
+	// transaction rather than only that statement: a deadlock (error 1213)
+	// or, with tidb_constraint_check_in_place_pessimistic=OFF, a lazy
+	// uniqueness check failure (error 8147). AbortedAt is that statement's
+	// batch index (the first one, if several). The statements before it were
+	// already discarded by the server. The statements after it had already
+	// been pipelined and still ran, in a new implicit transaction (sessions
+	// run with autocommit=0 — see Dial), which Rollback discards like any
+	// other failed batch. Always false for ExecuteAutoCommit, where such an
+	// error only affects its own statement.
+	TxnAborted bool
+	AbortedAt  int
 }
 
 // prepare sends COM_STMT_PREPARE for sqlText (unless already cached on this
@@ -461,7 +486,7 @@ func drainExecuteResponse(raw io.Reader, hasResultSet bool, cb func(*RowIterator
 		return fmt.Errorf("empty response packet")
 	}
 	if resp[0] == 0xFF {
-		return &SQLError{msg: errPacketText(resp)}
+		return newSQLError(resp)
 	}
 	if !hasResultSet {
 		if resp[0] != 0x00 {
@@ -522,7 +547,7 @@ func readOKorErr(raw io.Reader) error {
 		return fmt.Errorf("empty response packet")
 	}
 	if resp[0] == 0xFF {
-		return &SQLError{msg: errPacketText(resp)}
+		return newSQLError(resp)
 	}
 	if resp[0] != 0x00 {
 		return fmt.Errorf("expected OK, got first byte 0x%02x", resp[0])
@@ -536,6 +561,15 @@ func readOKorErr(raw io.Reader) error {
 // before returning. If any statement failed, Execute does NOT send
 // ROLLBACK — the transaction is left open on c, and the caller must
 // explicitly call c.Rollback (or otherwise resolve it) before reusing c.
+// If the caller forgets, the next Execute/ExecuteAutoCommit on c sends
+// ROLLBACK first, in the same write as the new batch, so a failed batch's
+// leftovers are never committed; Close on a pooled Conn in that state
+// destroys the connection instead of idling it.
+//
+// If a statement fails with a deadlock (or another error after which TiDB
+// rolls back the whole transaction), the statements pipelined after it
+// still run, but in a new implicit transaction rather than under
+// autocommit; Rollback discards them too. See ExecuteResult.TxnAborted.
 //
 // If every statement succeeded but COMMIT itself is then rejected by the
 // server, Execute returns a non-nil *CommitError (check with errors.As)
@@ -575,7 +609,11 @@ func (c *Conn) Execute(ctx context.Context, b *Batch) (*ExecuteResult, error) {
 // then reading all responses — but never sends BEGIN or COMMIT. Each
 // statement commits on its own as it executes, the same as issuing them one
 // at a time with no explicit transaction (MySQL's session-default
-// autocommit behavior). There is no transaction to roll back afterward —
+// autocommit behavior). Since sessions otherwise run with autocommit=0 (see
+// Dial), the pipeline is wrapped in SET autocommit=1 ... SET autocommit=0
+// within the same single write; their responses are read separately and
+// never shift a statement's Index. There is no transaction to roll back
+// afterward —
 // whatever already executed is already durable, successful or not — so
 // calling Rollback after ExecuteAutoCommit is unnecessary, though harmless
 // (it's a no-op with nothing open to roll back).
@@ -663,9 +701,9 @@ func (c *Conn) execute(ctx context.Context, b *Batch, explicitTxn bool) (*Execut
 		hasResultSet[i] = ps.hasResultSet
 	}
 
-	// BEGIN and every EXECUTE are encoded into one buffer first and then
-	// handed to the socket in a single Write call, rather than one Write
-	// per packet. Two reasons:
+	// Every command of the pipeline is encoded into one buffer first and
+	// then handed to the socket in a single Write call, rather than one
+	// Write per packet. Two reasons:
 	//
 	//  1. With TCP_NODELAY (Go's default for TCP conns), one Write per
 	//     packet can leave as one TCP segment per packet. A single Write
@@ -677,16 +715,34 @@ func (c *Conn) execute(ctx context.Context, b *Batch, explicitTxn bool) (*Execut
 	//     fail halfway, after BEGIN and earlier EXECUTEs were already sent
 	//     with their responses never read.
 	//
-	// BEGIN's own response is read first, right before the per-statement
-	// read loop — see below — rather than synchronously here: once every
-	// statement is already prepared (the common case on a reused Conn —
-	// see stmtCacheLimit), this is the difference between two round trips
-	// for a batch and one.
+	// The leading commands' responses (ROLLBACK, BEGIN / SET autocommit=1)
+	// are read right before the per-statement read loop rather than
+	// synchronously here: once every statement is already prepared (the
+	// common case on a reused Conn — see stmtCacheLimit), this is the
+	// difference between two round trips for a batch and one.
+	//
+	// The pipeline is:
+	//
+	//   [ROLLBACK] BEGIN            EXECUTE... (then COMMIT, separately)
+	//   [ROLLBACK] SET autocommit=1 EXECUTE... SET autocommit=0
+	//
+	// ROLLBACK is present only if an earlier failed batch was never rolled
+	// back. It must come first: both BEGIN and SET autocommit=1 implicitly
+	// COMMIT an open transaction, which would commit that batch's
+	// leftovers.
+	rollbackFirst := c.needsRollback
 	var pipeline bytes.Buffer
-	if explicitTxn {
-		if err := writeComQuery(&pipeline, "BEGIN"); err != nil {
-			return nil, fmt.Errorf("encode BEGIN: %w", err)
+	if rollbackFirst {
+		if err := writeComQuery(&pipeline, "ROLLBACK"); err != nil {
+			return nil, fmt.Errorf("encode ROLLBACK: %w", err)
 		}
+	}
+	lead := "BEGIN"
+	if !explicitTxn {
+		lead = "SET autocommit=1"
+	}
+	if err := writeComQuery(&pipeline, lead); err != nil {
+		return nil, fmt.Errorf("encode %s: %w", lead, err)
 	}
 	for i, s := range stmts {
 		payload, err := buildExecutePayload(ids[i], s.Args)
@@ -697,53 +753,147 @@ func (c *Conn) execute(ctx context.Context, b *Batch, explicitTxn bool) (*Execut
 			return nil, fmt.Errorf("encode exec #%d (%s): %w", i, s.SQL, err)
 		}
 	}
+	if !explicitTxn {
+		if err := writeComQuery(&pipeline, "SET autocommit=0"); err != nil {
+			return nil, fmt.Errorf("encode SET autocommit=0: %w", err)
+		}
+	}
 	if _, err := c.raw.Write(pipeline.Bytes()); err != nil {
 		c.broken = true
 		return nil, fmt.Errorf("write pipeline: %w", err)
 	}
 
-	if explicitTxn {
+	if rollbackFirst {
 		if err := readOKorErr(c.raw); err != nil {
-			var sqlErr *SQLError
-			if !errors.As(err, &sqlErr) {
-				// A genuine protocol-level failure reading BEGIN's own
-				// response (not an ERR packet — a read error, a malformed
-				// packet) desyncs the wire before we ever get to the
-				// EXECUTEs' responses. Nothing past this point is readable.
-				c.broken = true
-				return nil, fmt.Errorf("BEGIN failed: %w", err)
-			}
-			// BEGIN was cleanly rejected (an ERR packet) — the wire itself
-			// did not desync. The N EXECUTEs already written right behind
-			// it in the same pipeline have already reached the server and
-			// been processed under ordinary autocommit instead of the
-			// transaction this call promised — but their responses are
-			// still well-formed and still readable in order, exactly like
-			// the normal path below. Read them for real, so
-			// *BeginFailedError can report every statement's actual
-			// outcome instead of discarding a connection that's still
-			// perfectly usable.
-			stmtErrs, protoErr := c.readStatementResponses(stmts, hasResultSet)
-			if protoErr != nil {
-				c.broken = true
-				return nil, protoErr
-			}
-			allSucceeded := true
-			failed := make([]BeginFailedStatement, len(stmts))
-			for i, s := range stmts {
-				failed[i] = BeginFailedStatement{Index: i, SQL: s.SQL, Args: s.Args, Err: stmtErrs[i]}
-				if stmtErrs[i] != nil {
-					allSucceeded = false
-				}
-			}
-			return &ExecuteResult{AllSucceeded: allSucceeded}, &BeginFailedError{Err: sqlErr, Statements: failed}
+			// Practically unreachable (ROLLBACK is not rejected by TiDB),
+			// but if it happens, whatever was left open has already been
+			// implicitly committed by the BEGIN/SET right behind it. The
+			// remaining responses are not read, so the wire is out of sync
+			// and c must be discarded either way.
+			c.broken = true
+			return nil, fmt.Errorf("ROLLBACK of an earlier failed batch (prepended to this pipeline) failed: %w", err)
 		}
+		c.needsRollback = false
+	}
+
+	if !explicitTxn {
+		return c.finishAutoCommit(stmts, hasResultSet)
+	}
+
+	if err := readOKorErr(c.raw); err != nil {
+		var sqlErr *SQLError
+		if !errors.As(err, &sqlErr) {
+			// A genuine protocol-level failure reading BEGIN's own
+			// response (not an ERR packet — a read error, a malformed
+			// packet) desyncs the wire before we ever get to the
+			// EXECUTEs' responses. Nothing past this point is readable.
+			c.broken = true
+			return nil, fmt.Errorf("BEGIN failed: %w", err)
+		}
+		// BEGIN was cleanly rejected (an ERR packet) — the wire itself
+		// did not desync. The N EXECUTEs already written right behind
+		// it in the same pipeline have already reached the server and
+		// been processed outside the transaction this call promised (in
+		// an implicit, uncommitted one, since the session runs with
+		// autocommit=0) — but their responses are still well-formed and
+		// still readable in order, exactly like the normal path below.
+		// Read them for real, so *BeginFailedError can report every
+		// statement's actual outcome instead of discarding a connection
+		// that's still perfectly usable.
+		stmtErrs, protoErr := c.readStatementResponses(stmts, hasResultSet)
+		if protoErr != nil {
+			c.broken = true
+			return nil, protoErr
+		}
+		c.needsRollback = true
+		allSucceeded := true
+		failed := make([]BeginFailedStatement, len(stmts))
+		for i, s := range stmts {
+			failed[i] = BeginFailedStatement{Index: i, SQL: s.SQL, Args: s.Args, Err: stmtErrs[i]}
+			if stmtErrs[i] != nil {
+				allSucceeded = false
+			}
+		}
+		return &ExecuteResult{AllSucceeded: allSucceeded}, &BeginFailedError{Err: sqlErr, Statements: failed}
 	}
 
 	stmtErrs, protoErr := c.readStatementResponses(stmts, hasResultSet)
 	if protoErr != nil {
 		c.broken = true
 		return nil, protoErr
+	}
+	res := &ExecuteResult{AllSucceeded: true}
+	for i, e := range stmtErrs {
+		if e == nil {
+			continue
+		}
+		res.AllSucceeded = false
+		if !res.TxnAborted && abortsTxn(e) {
+			res.TxnAborted = true
+			res.AbortedAt = i
+		}
+	}
+	if !res.AllSucceeded {
+		c.needsRollback = true
+		return res, nil
+	}
+
+	if err := writeComQuery(c.raw, "COMMIT"); err != nil {
+		c.broken = true
+		return nil, fmt.Errorf("write COMMIT: %w", err)
+	}
+	if err := readOKorErr(c.raw); err != nil {
+		var sqlErr *SQLError
+		if errors.As(err, &sqlErr) {
+			// The wire round-tripped fine; the server rejected COMMIT
+			// itself and has already rolled back server-side (see
+			// CommitError's doc comment) — c is healthy, only the
+			// batch's net effect didn't land.
+			return &ExecuteResult{AllSucceeded: false}, &CommitError{Err: sqlErr}
+		}
+		// A genuine protocol-level failure reading COMMIT's response —
+		// the wire could be desynced. Discard c.
+		c.broken = true
+		return nil, fmt.Errorf("COMMIT failed: %w", err)
+	}
+	return res, nil
+}
+
+// finishAutoCommit reads the rest of an ExecuteAutoCommit pipeline's
+// responses: SET autocommit=1, the statements, SET autocommit=0.
+//
+// Either SET being rejected is not expected to happen, but neither can be
+// treated as a per-statement failure: if SET autocommit=1 failed, the
+// statements ran inside an implicit transaction that was never committed;
+// if SET autocommit=0 failed, the session is left in autocommit mode, which
+// would silently reintroduce the problem autocommit=0 exists to prevent
+// (see sessionDSN). Both responses are still read so every callback fires
+// and the wire stays in sync, but c is then marked broken: closing it is
+// what discards the uncommitted transaction / the autocommit session.
+func (c *Conn) finishAutoCommit(stmts []Statement, hasResultSet []bool) (*ExecuteResult, error) {
+	setOnErr := readOKorErr(c.raw)
+	var sqlErr *SQLError
+	if setOnErr != nil && !errors.As(setOnErr, &sqlErr) {
+		c.broken = true
+		return nil, fmt.Errorf("SET autocommit=1 failed: %w", setOnErr)
+	}
+	stmtErrs, protoErr := c.readStatementResponses(stmts, hasResultSet)
+	if protoErr != nil {
+		c.broken = true
+		return nil, protoErr
+	}
+	setOffErr := readOKorErr(c.raw)
+	if setOffErr != nil && !errors.As(setOffErr, &sqlErr) {
+		c.broken = true
+		return nil, fmt.Errorf("SET autocommit=0 failed: %w", setOffErr)
+	}
+	if setOnErr != nil {
+		c.broken = true
+		return nil, fmt.Errorf("SET autocommit=1 was rejected, so the batch ran inside an implicit transaction that was not committed; this Conn is unusable, Close it to discard that transaction: %w", setOnErr)
+	}
+	if setOffErr != nil {
+		c.broken = true
+		return nil, fmt.Errorf("SET autocommit=0 after the batch was rejected (the statements themselves ran and committed as reported to their callbacks); this Conn is unusable: %w", setOffErr)
 	}
 	allOK := true
 	for _, e := range stmtErrs {
@@ -752,28 +902,6 @@ func (c *Conn) execute(ctx context.Context, b *Batch, explicitTxn bool) (*Execut
 			break
 		}
 	}
-
-	if explicitTxn && allOK {
-		if err := writeComQuery(c.raw, "COMMIT"); err != nil {
-			c.broken = true
-			return nil, fmt.Errorf("write COMMIT: %w", err)
-		}
-		if err := readOKorErr(c.raw); err != nil {
-			var sqlErr *SQLError
-			if errors.As(err, &sqlErr) {
-				// The wire round-tripped fine; the server rejected COMMIT
-				// itself and has already rolled back server-side (see
-				// CommitError's doc comment) — c is healthy, only the
-				// batch's net effect didn't land.
-				return &ExecuteResult{AllSucceeded: false}, &CommitError{Err: sqlErr}
-			}
-			// A genuine protocol-level failure reading COMMIT's response —
-			// the wire could be desynced. Discard c.
-			c.broken = true
-			return nil, fmt.Errorf("COMMIT failed: %w", err)
-		}
-	}
-
 	return &ExecuteResult{AllSucceeded: allOK}, nil
 }
 
@@ -793,5 +921,6 @@ func (c *Conn) Rollback(ctx context.Context) error {
 		c.broken = true
 		return err
 	}
+	c.needsRollback = false
 	return nil
 }

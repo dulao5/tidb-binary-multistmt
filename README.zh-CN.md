@@ -50,6 +50,8 @@
   - 客户端流式接收全部响应，精准判断每一条语句的成败。
   - **决策提交或回滚**：如果所有语句均成功，客户端发送 `COMMIT`；只要有任何一条语句出错，客户端发送 `ROLLBACK`。
   - 即使后续语句被执行了，由于处于悲观事务中，一次 `ROLLBACK` 就能干净地撤销所有修改，**彻底保证事务的原子性（All-or-Nothing）**！
+  - 有一种情况需要特别处理：遇到死锁（错误 1213），或在 `tidb_constraint_check_in_place_pessimistic=OFF` 时延迟唯一性检查失败（8147），TiDB 会回滚整个事务而不仅是出错的语句，会话随之退出事务。如果是 `autocommit=1`，排在其后的已发送语句会各自自动提交，`ROLLBACK` 无法撤销。因此本库让所有连接都以 `autocommit=0` 运行（DSN 中指定 `autocommit=1` 会报错），这些语句会在一个新的隐式事务中执行，并被 `ROLLBACK` 丢弃。这种情况通过 `ExecuteResult.TxnAborted` / `AbortedAt` 报告。
+  - 如果批次失败后忘记调用 `Rollback()`，同一连接上的下一次 `Execute`/`ExecuteAutoCommit` 会在同一次写入的开头先发送 `ROLLBACK`；处于该状态的池化连接在 `Close` 时会被销毁而不是放回连接池。失败批次的残留永远不会被提交。
   - 整个悲观事务仅需 **2 次 TCP 通信**。
 
 ---
@@ -238,7 +240,7 @@ b.Add(sql, args, nil)
 
 ### 5. `ExecuteAutoCommit`：免事务极速执行
 如果你的批处理全为**只读查询**，或者属于允许局部成功的日志写入等场景，可以使用 `ExecuteAutoCommit`：
-- 不发送 `BEGIN` 和 `COMMIT`，所有语句在 autocommit 模式下执行。
+- 不发送 `BEGIN` 和 `COMMIT`，每条语句各自提交。由于连接平时以 `autocommit=0` 运行，批次会在同一次写入中被 `SET autocommit=1` ... `SET autocommit=0` 包裹。
 - 整个批处理仅需 **1 次 TCP 往返**！
 
 ```go
